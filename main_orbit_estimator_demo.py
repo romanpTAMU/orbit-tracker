@@ -41,13 +41,17 @@ def run_leo_test():
         v_dir_samples=32,   # was 90
         v_mag_samples=6,    # was 10
         max_seeds=800,      # hard cap on seeds
-        parallel_workers=1,  # set to CPU core count on DGX
+        parallel_workers=8,  # Use multiple CPU cores for LM parallelization
         topk_stage2=20,     # refine only best 20
         # output time grid
         output_times=scene["t"],
         # STM partials: finite-diff full acceleration partials (includes J2 effects)
         stm_use_fd_for_accel_partials=True,
         fd_eps_r=1.0,
+        # GPU acceleration
+        use_gpu_stage1=True,  # Enable GPU for stage-1 filtering
+        gpu_dt=10.0,  # Fixed step for GPU RK4
+        gpu_topk_filter=150,  # Keep top 150 from GPU before CPU LM
     )
 
     # Use only a few observations near closest approach
@@ -207,7 +211,7 @@ def run_meo_molniya_test():
         v_dir_samples=40,
         v_mag_samples=8,
         max_seeds=1000,  # Reduced from 1200 for speed
-        parallel_workers=1,
+        parallel_workers=8,  # Use multiple CPU cores for LM parallelization
         topk_stage2=25,  # Reduced from 30
         # LM: fewer iterations for stage-1 to speed up (stage-2 still thorough)
         lm_max_iters_stage1=15,  # Reduced from 20
@@ -217,6 +221,10 @@ def run_meo_molniya_test():
         # STM partials: finite-diff full acceleration partials (includes J2 effects)
         stm_use_fd_for_accel_partials=True,
         fd_eps_r=10.0,  # Larger FD step for larger distances
+        # GPU acceleration
+        use_gpu_stage1=True,  # Enable GPU for stage-1 filtering
+        gpu_dt=60.0,  # 1-minute step for longer Molniya arc
+        gpu_topk_filter=150,  # More aggressive filtering: keep only top 150 from GPU before CPU LM
     )
 
     # Use fewer observations for speed (still enough geometry for Molniya)

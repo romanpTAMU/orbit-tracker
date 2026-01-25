@@ -39,6 +39,16 @@ class EstimatorConfig:
     parallel_workers: int = 1
     topk_stage2: int = 50
 
+    # GPU acceleration
+    use_gpu_stage1: bool = False  # Use GPU for stage-1 cost evaluation
+    gpu_dt: float = 10.0  # Fixed step size for GPU RK4 propagation
+    gpu_topk_filter: int = 200  # Keep top-K seeds from GPU filtering before CPU LM
+
+    # GPU acceleration
+    use_gpu_stage1: bool = False  # Use GPU for stage-1 cost evaluation
+    gpu_dt: float = 10.0  # Fixed step size for GPU RK4 propagation
+    gpu_topk_filter: int = 200  # Keep top-K seeds from GPU filtering before CPU LM
+
     # LM
     lm_max_iters_stage1: int = 20
     lm_max_iters_stage2: int = 60
@@ -544,32 +554,162 @@ def solve_with_multistart(obs_list: list[dict[str, Any]], cfg: EstimatorConfig) 
     if len(seeds) == 0:
         raise RuntimeError("No valid seeds generated; check rho/v grids and sanity constraints.")
 
-    # Stage 1
-    print("[estimator] Starting stage-1 LM over seeds")
-    if cfg_run.parallel_workers and cfg_run.parallel_workers > 1:
-        from concurrent.futures import ProcessPoolExecutor
+    # Stage 1: GPU filtering or CPU LM
+    use_gpu = False
+    if cfg_run.use_gpu_stage1:
+        try:
+            from gpu_orbit import check_gpu_available, stage1_costs_gpu
 
-        with ProcessPoolExecutor(max_workers=int(cfg_run.parallel_workers)) as ex:
-            results = list(ex.map(_stage1_worker, [(s, t0, obs_list, cfg_run) for s in seeds]))
+            if not check_gpu_available():
+                print("[estimator] GPU requested but not available; falling back to CPU")
+            else:
+                use_gpu = True
+        except ImportError:
+            print("[estimator] GPU modules not available; falling back to CPU")
+
+    if use_gpu:
+        print("[estimator] Using GPU for stage-1 cost evaluation")
+        # Prepare measurement data
+        t_meas = np.array([float(o["t"]) for o in obs_list], dtype=np.float64)
+        r_obs = np.array([o["r_c"] for o in obs_list], dtype=np.float64)
+        u_obs = np.array([o["u_obs"] for o in obs_list], dtype=np.float64)
+        rho_obs = None
+        if obs_list[0].get("has_range", False) and cfg_run.sig_rho is not None:
+            rho_obs = np.array([float(o["rho_obs"]) for o in obs_list], dtype=np.float64)
+
+        w_ang = float(obs_list[0].get("w_ang", 1.0 / (cfg_run.sig_theta_rad**2)))
+        w_rho = None
+        if rho_obs is not None:
+            w_rho = float(obs_list[0].get("w_rho", 1.0 / (cfg_run.sig_rho**2)))
+
+        # Convert seeds to batch array
+        x0_batch = np.array(seeds, dtype=np.float64)  # (N_seeds, 6)
+
+        # GPU cost evaluation - try multiple GPU backends
+        costs_gpu = None
+        gpu_backend = None
+        
+        # Try 1: Pure CuPy (most reliable, no Numba needed)
+        try:
+            from gpu_orbit_cupy_pure import stage1_costs_gpu as stage1_costs_gpu_cupy
+            costs_gpu, _, _ = stage1_costs_gpu_cupy(
+                x0_batch,
+                t0,
+                t_meas,
+                r_obs,
+                u_obs,
+                rho_obs,
+                w_ang,
+                w_rho,
+                dt=cfg_run.gpu_dt,
+                use_j2=cfg_run.use_j2,
+            )
+            gpu_backend = "CuPy (pure)"
+        except Exception as e1:
+            # Try 2: Numba CUDA (faster but may fail on Windows/CUDA 12.x)
+            try:
+                from gpu_orbit import stage1_costs_gpu
+                costs_gpu, _, _ = stage1_costs_gpu(
+                    x0_batch,
+                    t0,
+                    t_meas,
+                    r_obs,
+                    u_obs,
+                    rho_obs,
+                    w_ang,
+                    w_rho,
+                    dt=cfg_run.gpu_dt,
+                    use_j2=cfg_run.use_j2,
+                )
+                gpu_backend = "Numba CUDA"
+            except Exception as e2:
+                # GPU failed - fall back to CPU
+                print(f"[estimator] GPU evaluation failed (CuPy: {type(e1).__name__}, Numba: {type(e2).__name__}), falling back to CPU")
+                print(f"[estimator] CPU parallelization with {cfg_run.parallel_workers} workers should still be fast")
+                use_gpu = False
+                costs_gpu = None
+        
+        if gpu_backend:
+            print(f"[estimator] Using GPU backend: {gpu_backend}")
+
+        if use_gpu and costs_gpu is not None:
+            # Sort by cost and take top-K
+            sorted_indices = np.argsort(costs_gpu)
+            topk_indices = sorted_indices[: min(cfg_run.gpu_topk_filter, len(seeds))]
+            topk_seeds = [seeds[i] for i in topk_indices]
+            topk_costs = costs_gpu[topk_indices]
+
+            print(
+                f"[estimator] GPU stage-1 complete; best cost = {topk_costs[0]:.3e}, "
+                f"taking {len(topk_seeds)} to CPU LM stage-1"
+            )
+        else:
+            # No GPU filtering - use all seeds
+            topk_seeds = seeds
+
+        # Run CPU LM on filtered seeds
+        if cfg_run.parallel_workers and cfg_run.parallel_workers > 1:
+            import os
+            from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
+            
+            # Use ThreadPoolExecutor on Windows to avoid multiprocessing import issues
+            # ThreadPoolExecutor works fine for NumPy operations (releases GIL)
+            if os.name == 'nt':  # Windows
+                with ThreadPoolExecutor(max_workers=int(cfg_run.parallel_workers)) as ex:
+                    results = list(ex.map(_stage1_worker, [(s, t0, obs_list, cfg_run) for s in topk_seeds]))
+            else:
+                with ProcessPoolExecutor(max_workers=int(cfg_run.parallel_workers)) as ex:
+                    results = list(ex.map(_stage1_worker, [(s, t0, obs_list, cfg_run) for s in topk_seeds]))
+        else:
+            loop = topk_seeds
+            if tqdm is not None:
+                loop = tqdm(topk_seeds, desc="Stage1 LM (CPU)", unit="seed")
+            results = []
+            for s in loop:
+                results.append(_stage1_worker((s, t0, obs_list, cfg_run)))
+
+        results.sort(key=lambda d: d["cost"])
+        topk = results[: min(cfg.topk_stage2, len(results))]
+        print(f"[estimator] CPU stage-1 LM complete; best cost = {topk[0]['cost']:.3e}, taking {len(topk)} to stage-2")
     else:
-        loop = seeds
-        if tqdm is not None:
-            loop = tqdm(seeds, desc="Stage1 LM", unit="seed")
-        results = []
-        for s in loop:
-            results.append(_stage1_worker((s, t0, obs_list, cfg_run)))
+        # Original CPU-only path
+        print("[estimator] Starting stage-1 LM over seeds (CPU)")
+        if cfg_run.parallel_workers and cfg_run.parallel_workers > 1:
+            import os
+            from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
+            
+            # Use ThreadPoolExecutor on Windows to avoid multiprocessing import issues
+            if os.name == 'nt':  # Windows
+                with ThreadPoolExecutor(max_workers=int(cfg_run.parallel_workers)) as ex:
+                    results = list(ex.map(_stage1_worker, [(s, t0, obs_list, cfg_run) for s in seeds]))
+            else:
+                with ProcessPoolExecutor(max_workers=int(cfg_run.parallel_workers)) as ex:
+                    results = list(ex.map(_stage1_worker, [(s, t0, obs_list, cfg_run) for s in seeds]))
+        else:
+            loop = seeds
+            if tqdm is not None:
+                loop = tqdm(seeds, desc="Stage1 LM", unit="seed")
+            results = []
+            for s in loop:
+                results.append(_stage1_worker((s, t0, obs_list, cfg_run)))
 
-    results.sort(key=lambda d: d["cost"])
-    topk = results[: min(cfg.topk_stage2, len(results))]
-    print(f"[estimator] Stage-1 complete; best cost = {topk[0]['cost']:.3e}, taking {len(topk)} to stage-2")
+        results.sort(key=lambda d: d["cost"])
+        topk = results[: min(cfg.topk_stage2, len(results))]
+        print(f"[estimator] Stage-1 complete; best cost = {topk[0]['cost']:.3e}, taking {len(topk)} to stage-2")
 
     # Stage 2
     print("[estimator] Starting stage-2 refinement")
     if cfg_run.parallel_workers and cfg_run.parallel_workers > 1:
-        from concurrent.futures import ProcessPoolExecutor
-
-        with ProcessPoolExecutor(max_workers=int(cfg_run.parallel_workers)) as ex:
-            results2 = list(ex.map(_stage2_worker, [(item["x"], t0, obs_list, cfg_run) for item in topk]))
+        import os
+        from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
+        
+        # Use ThreadPoolExecutor on Windows to avoid multiprocessing import issues
+        if os.name == 'nt':  # Windows
+            with ThreadPoolExecutor(max_workers=int(cfg_run.parallel_workers)) as ex:
+                results2 = list(ex.map(_stage2_worker, [(item["x"], t0, obs_list, cfg_run) for item in topk]))
+        else:
+            with ProcessPoolExecutor(max_workers=int(cfg_run.parallel_workers)) as ex:
+                results2 = list(ex.map(_stage2_worker, [(item["x"], t0, obs_list, cfg_run) for item in topk]))
     else:
         loop2 = topk
         if tqdm is not None:
@@ -699,8 +839,26 @@ def estimate_orbit_from_spaceborne_images(
     meas: dict[str, Any],
     cfg: EstimatorConfig,
     select_n_obs: int = 9,
+    selection_mode: str = "closest_range",
 ) -> dict[str, Any]:
-    obs_list = preprocess_measurements(meas, cfg, select_n=select_n_obs, selection_mode="closest_range")
+    """
+    Estimate orbit from spaceborne LOS (and optional range) measurements.
+    
+    Parameters
+    ----------
+    meas : dict
+        Measurement dictionary with keys: t, r_obs, u_obs, (optional) rho_obs
+    cfg : EstimatorConfig
+        Estimator configuration
+    select_n_obs : int, optional
+        Number of observations to use (default: 9)
+    selection_mode : str, optional
+        How to select observations:
+        - "closest_range": Select observations near closest approach (requires range)
+        - "uniform": Select evenly spaced observations (works for LOS-only)
+        Default: "closest_range"
+    """
+    obs_list = preprocess_measurements(meas, cfg, select_n=select_n_obs, selection_mode=selection_mode)
     best, t0 = solve_with_multistart(obs_list, cfg)
 
     x0_hat = np.asarray(best["x"], dtype=np.float64)
